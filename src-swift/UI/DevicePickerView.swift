@@ -21,6 +21,7 @@ final class DevicePickerView: PanelRowView {
 
     var onSelect: ((CoolerBLEManager.DiscoveredDevice) -> Void)?
     var onScan: (() -> Void)?
+    var onCancel: (() -> Void)?
     var onOpenGuide: (() -> Void)?
     /// Brings the Bluetooth adapter up for the first time, which is what asks
     /// the user for permission.
@@ -28,11 +29,14 @@ final class DevicePickerView: PanelRowView {
     var onOpenBluetoothSettings: (() -> Void)?
 
     private var devices: [CoolerBLEManager.DiscoveredDevice] = []
+    private var connectedIDs: Set<UUID> = []
+    private var isAddingMode = false
     /// The live Bluetooth phase, rather than a flag this view sets when the
     /// Scan button is pressed. Pressing Scan with the adapter off starts
     /// nothing at all, and a picker left spinning on that reports the app's own
     /// bug as the device's.
     private var phase: ConnectionPhase = .idle
+    private var isScanningFlag = false
     private var permission: CoolerBLEManager.Permission = .granted
     /// False while an update is installing — see `AppDelegate.isInstallingUpdate`.
     private var actionsEnabled = true
@@ -40,7 +44,7 @@ final class DevicePickerView: PanelRowView {
     /// found" from "nothing looked for yet".
     private var hasScanned = false
 
-    private var isScanning: Bool { phase == .scanning }
+    private var isScanning: Bool { isScanningFlag || phase == .scanning }
     private var isBluetoothAvailable: Bool {
         permission == .granted && phase != .bluetoothOff
     }
@@ -52,6 +56,7 @@ final class DevicePickerView: PanelRowView {
     private let emptyLabel = NSTextField(labelWithString: "")
     private let scanButton = PillButton(title: "Scan")
     private let guideLink = LinkButton(title: "Add support for your cooler →")
+    private let cancelLink = LinkButton(title: "Close")
 
     /// The picker's own height never changes, and deliberately so: `NSMenu`
     /// re-lays out hidden and shown *rows* while it is open, but not a row
@@ -154,6 +159,13 @@ final class DevicePickerView: PanelRowView {
         guideLink.frame = NSRect(x: pad, y: y, width: min(guideLink.fittingWidth, content),
                                  height: LinkButton.height)
         addSubview(guideLink)
+
+        cancelLink.onClick = { [weak self] in self?.onCancel?() }
+        let cancelW = cancelLink.fittingWidth
+        cancelLink.frame = NSRect(x: width - pad - cancelW, y: y, width: cancelW,
+                                  height: LinkButton.height)
+        cancelLink.isHidden = true
+        addSubview(cancelLink)
         y += LinkButton.height + Layout.pad
 
         frame.size.height = y
@@ -171,16 +183,30 @@ final class DevicePickerView: PanelRowView {
     /// derived from it, so a scan that never starts — or one ended by something
     /// other than the settle timer — can't leave the view stranded.
     func setState(phase: ConnectionPhase,
+                  isScanning: Bool = false,
                   permission: CoolerBLEManager.Permission,
-                  actionsEnabled: Bool) {
+                  actionsEnabled: Bool,
+                  connectedIDs: Set<UUID> = [],
+                  isAddingMode: Bool = false) {
+        let scanningNow = isScanning || phase == .scanning
+        let wasScanning = self.isScanning
+        let idsChanged = (connectedIDs != self.connectedIDs)
         guard phase != self.phase
+            || scanningNow != wasScanning
             || permission != self.permission
-            || actionsEnabled != self.actionsEnabled else { return }
+            || actionsEnabled != self.actionsEnabled
+            || idsChanged
+            || isAddingMode != self.isAddingMode else { return }
         self.actionsEnabled = actionsEnabled
-        if phase == .scanning {
+        self.connectedIDs = connectedIDs
+        self.isAddingMode = isAddingMode
+        self.isScanningFlag = isScanning
+        if scanningNow && !wasScanning {
             // Results from the previous scan describe a moment that has passed;
             // a device now out of range must not stay clickable.
             devices = []
+            rebuildRows()
+        } else if idsChanged {
             rebuildRows()
         }
         self.phase = phase
@@ -223,6 +249,8 @@ final class DevicePickerView: PanelRowView {
             listSpinner.stopAnimation(nil)
         }
 
+        cancelLink.isHidden = !isAddingMode
+
         if let hint = emptyHint, !hasRows {
             emptyLabel.stringValue = hint
             emptyLabel.isHidden = false
@@ -242,11 +270,15 @@ final class DevicePickerView: PanelRowView {
         // "Bluetooth is off" outranks anything about the results: with the
         // adapter down, the list is stale rather than empty.
         guard isBluetoothAvailable else { return phase.statusText }
-        if isScanning { return Text.scanning }
+        if isScanning {
+            return isAddingMode ? "Scanning for another cooler…" : Text.scanning
+        }
         guard hasScanned else { return Text.unscanned }
         let supported = devices.filter(\.isSupported).count
         if supported > 0 {
-            return "Choose a cooler to connect · \(supported) supported"
+            return isAddingMode
+                ? "Pick another cooler to connect · \(supported) supported"
+                : "Choose a cooler to connect · \(supported) supported"
         }
         if devices.isEmpty { return Text.nothingFound }
         return "No supported coolers · \(devices.count) other "
@@ -310,10 +342,10 @@ final class DevicePickerView: PanelRowView {
             y += Layout.groupHeaderHeight
 
             for device in group.devices {
-                let row = DeviceRowView(device: device)
-                // Unsupported rows are shown for identification only — there is
-                // no profile to drive them with.
-                if device.isSupported {
+                let alreadyConnected = connectedIDs.contains(device.peripheral.identifier)
+                let row = DeviceRowView(device: device, alreadyConnected: alreadyConnected)
+                // Unsupported or already-connected rows are shown for identification only.
+                if device.isSupported && !alreadyConnected {
                     row.onClick = { [weak self] in self?.deviceTapped(device) }
                 }
                 laidOut.append((row, Layout.rowHeight))
@@ -369,6 +401,8 @@ final class DevicePickerView: PanelRowView {
         let point = convert(event.locationInWindow, from: nil)
         if scanButton.frame.contains(point) {
             scanButton.performClick()
+        } else if !cancelLink.isHidden && cancelLink.frame.contains(point) {
+            cancelLink.performClick()
         } else if guideLink.frame.contains(point) {
             guideLink.performClick()
         } else if let row = deviceRow(at: point) {
@@ -379,6 +413,7 @@ final class DevicePickerView: PanelRowView {
     private func updateHover(at point: NSPoint?) {
         scanButton.isHovered = point.map(scanButton.frame.contains) ?? false
         guideLink.isHovered = point.map(guideLink.frame.contains) ?? false
+        cancelLink.isHovered = !cancelLink.isHidden && (point.map(cancelLink.frame.contains) ?? false)
         let hovered = point.flatMap(deviceRow(at:))
         for case let row as DeviceRowView in rowsView.subviews {
             row.isHovered = (row === hovered)
@@ -451,19 +486,25 @@ private final class DeviceRowView: NSView {
 
     private static let detailWidth: CGFloat = 84
 
-    init(device: CoolerBLEManager.DiscoveredDevice) {
+    init(device: CoolerBLEManager.DiscoveredDevice, alreadyConnected: Bool = false) {
         super.init(frame: .zero)
 
-        nameLabel.stringValue = device.name
+        nameLabel.stringValue = device.profile?.modelName ?? device.name
         nameLabel.font = UIStyle.bodyFont
         nameLabel.lineBreakMode = .byTruncatingTail
         addSubview(nameLabel)
 
-        detailLabel.stringValue = device.isSupported
-            ? Self.signalDescription(device.rssi)
-            : "Not supported"
+        if alreadyConnected {
+            detailLabel.stringValue = "Connected"
+            detailLabel.textColor = .systemGreen
+        } else if device.isSupported {
+            detailLabel.stringValue = Self.signalDescription(device.rssi)
+            detailLabel.textColor = .tertiaryLabelColor
+        } else {
+            detailLabel.stringValue = "Not supported"
+            detailLabel.textColor = .tertiaryLabelColor
+        }
         detailLabel.font = UIStyle.captionFont
-        detailLabel.textColor = .tertiaryLabelColor
         detailLabel.alignment = .right
         addSubview(detailLabel)
 

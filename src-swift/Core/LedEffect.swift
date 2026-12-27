@@ -16,14 +16,20 @@ enum LedEffect: Int, CaseIterable {
     case breath
     case stroke
     case auto
+    /// REDMAGIC native "Automático" light (`0x1013 = 01 00 00 00`, Touwan `light_auto`):
+    /// the cooler's own MCU picks the LED colour from its internal temperature (`0x1014`),
+    /// with the official bands `< 18°C` / `18–24°C` / `>= 25°C`. Appended last so the
+    /// persisted raw values of the existing effects never shift.
+    case coolerAuto
 
     var title: String {
         switch self {
-        case .off:      return "Off"
-        case .colorful: return "Colorful"
-        case .breath:   return "Breath"
-        case .stroke:   return "Stroke"
-        case .auto:     return "Auto"
+        case .off:        return "Off"
+        case .colorful:   return "Rainbow"
+        case .breath:     return "Pulse"
+        case .stroke:     return "Solid"
+        case .auto:       return "Thermal"
+        case .coolerAuto: return "Auto"
         }
     }
 

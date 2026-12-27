@@ -9,18 +9,25 @@ struct MenuRows {
     let updateBanner: NSMenuItem
     let skipUpdate: NSMenuItem
     let coolerPanel: NSMenuItem
+    let targetBar: NSMenuItem
     let devicesHeader: NSMenuItem
     let devicePicker: NSMenuItem
     let coolingHeader: NSMenuItem
     let modeSwitch: NSMenuItem
     let autoOptions: NSMenuItem
+    let turboPreset: NSMenuItem
+    let turboStatus: NSMenuItem
     let coolingSlider: NSMenuItem
     let manualTimer: NSMenuItem
+    let lowTecToggle: NSMenuItem
     let ledHeader: NSMenuItem
     let effect: NSMenuItem
     let breathToggle: NSMenuItem
     let color: NSMenuItem
     let turnOff: NSMenuItem
+    let multiCoolerToggle: NSMenuItem
+    let menuBarBatteryToggle: NSMenuItem
+    let addCooler: NSMenuItem
     let changeDevice: NSMenuItem
 }
 
@@ -63,8 +70,16 @@ extension AppDelegate: NSMenuDelegate {
         // below it.
         coolerPanel = CoolerPanelView(width: width)
         coolerPanel.onConnect = { [weak self] in self?.connectDevice() }
+        coolerPanel.onSelectCooler = { [weak self] in self?.selectControlTarget(.single($0)) }
+        coolerPanel.onRemoveCooler = { [weak self] in self?.removeCooler(id: $0) }
         let coolerPanelItem = wrap(coolerPanel)
         menu.addItem(coolerPanelItem)
+
+        targetBar = CoolerTargetBarView(width: width)
+        targetBar.onSelect = { [weak self] in self?.selectControlTarget($0) }
+        let targetBarItem = wrap(targetBar)
+        targetBarItem.isHidden = true
+        menu.addItem(targetBarItem)
 
         // Section titles are rows of their own, sitting above the panel they
         // name rather than inside it — the arrangement Settings already used,
@@ -76,6 +91,7 @@ extension AppDelegate: NSMenuDelegate {
         devicePicker = DevicePickerView(width: width)
         devicePicker.onSelect = { [weak self] in self?.selectDiscoveredDevice($0) }
         devicePicker.onScan = { [weak self] in self?.scanAgainForDevices() }
+        devicePicker.onCancel = { [weak self] in self?.cancelAddCooler() }
         devicePicker.onOpenGuide = { [weak self] in self?.openAddingDevicesGuide() }
         devicePicker.onRequestPermission = { [weak self] in self?.requestBluetoothAccess() }
         devicePicker.onOpenBluetoothSettings = {
@@ -101,9 +117,25 @@ extension AppDelegate: NSMenuDelegate {
 
         autoOptions = AutoOptionsView(width: width)
         autoOptions.onEngageChange = { [weak self] in self?.setEngage($0) }
+        autoOptions.onShutoffChange = { [weak self] in self?.setShutoff($0) }
+        autoOptions.onMinFanChange = { [weak self] in self?.setSmartMaxMinFan($0) }
+        autoOptions.onProfileChange = { [weak self] in self?.setAutoProfile($0) }
         autoOptions.panelSegment = .bottom
         let autoOptionsItem = wrap(autoOptions)
         menu.addItem(autoOptionsItem)
+
+        turboPresetPicker = TurboPresetPickerView(width: width)
+        turboPresetPicker.onSelect = { [weak self] in self?.selectTurboPreset($0) }
+        turboPresetPicker.panelSegment = .middle
+        let turboPresetItem = wrap(turboPresetPicker)
+        turboPresetItem.isHidden = true
+        menu.addItem(turboPresetItem)
+
+        turboStatus = TurboStatusView(width: width)
+        turboStatus.panelSegment = .bottom
+        let turboStatusItem = wrap(turboStatus)
+        turboStatusItem.isHidden = true
+        menu.addItem(turboStatusItem)
 
         coolingSlider = CoolingSliderView(width: width)
         coolingSlider.onStep = { [weak self] in self?.applyManualStep($0) }
@@ -119,6 +151,13 @@ extension AppDelegate: NSMenuDelegate {
         let manualTimerItem = wrap(manualTimerRow)
         menu.addItem(manualTimerItem)
 
+        lowTecToggle = LowTecToggleView(width: width)
+        lowTecToggle.onToggle = { [weak self] in self?.setLowTec($0) }
+        lowTecToggle.panelSegment = .bottom
+        let lowTecToggleItem = wrap(lowTecToggle)
+        lowTecToggleItem.isHidden = true
+        menu.addItem(lowTecToggleItem)
+
         let ledHeader = wrap(SectionHeaderRow(width: width, title: "Light"))
         menu.addItem(ledHeader)
 
@@ -133,7 +172,7 @@ extension AppDelegate: NSMenuDelegate {
         menu.addItem(breathToggleItem)
 
         colorPicker = HueSpectrumPickerView(width: width)
-        colorPicker.onSelect = { [weak self] in self?.applyLedHue($0) }
+        colorPicker.onSelect = { [weak self] hue, isFinal in self?.applyLedHue(hue, isFinal: isFinal) }
         let colorItem = wrap(colorPicker)
         menu.addItem(colorItem)
 
@@ -143,11 +182,27 @@ extension AppDelegate: NSMenuDelegate {
         // depends on what is visible, so refresh() assigns the segments.
         menu.addItem(wrap(SectionHeaderRow(width: width, title: "Settings")))
 
-        turnOffRow = settingsRow("Turn Off", symbol: "power") {
+        turnOffRow = settingsRow("Turn Off Cooler", symbol: "power") {
             [weak self] in self?.turnOff()
         }
         let turnOff = wrap(turnOffRow)
         menu.addItem(turnOff)
+
+        multiCoolerToggle = MultiCoolerToggleView(width: width)
+        multiCoolerToggle.onToggle = { [weak self] in self?.setMultiCooler($0) }
+        let multiCoolerItem = wrap(multiCoolerToggle)
+        menu.addItem(multiCoolerItem)
+
+        menuBarBatteryToggle = MenuBarBatteryToggleView(width: width)
+        menuBarBatteryToggle.onToggle = { [weak self] in self?.setShowMenuBarBattery($0) }
+        let menuBarBatteryItem = wrap(menuBarBatteryToggle)
+        menu.addItem(menuBarBatteryItem)
+
+        addCoolerRow = MenuActionRow(width: width, title: "Add Cooler…", symbol: "plus.circle")
+        addCoolerRow.onClick = { [weak self] in self?.addCooler() }
+        let addCooler = wrap(addCoolerRow)
+        addCooler.isHidden = true
+        menu.addItem(addCooler)
 
         // Unlike its neighbours this row leaves the menu open, because
         // everything it does — the inline picker, the scan progress — is
@@ -158,12 +213,8 @@ extension AppDelegate: NSMenuDelegate {
         let changeDevice = wrap(changeDeviceRow)
         menu.addItem(changeDevice)
 
-        // The way out of the app, and the last row for that reason. It replaces
-        // a plain "Quit": quitting already turned the cooler off and dropped the
-        // link — leaving hardware running after its controller exits is not an
-        // option — so a separate Quit only offered the same thing under a name
-        // that hid what it did.
-        turnOffQuitRow = settingsRow("Turn Off & Quit", symbol: "power.circle") {
+        // The way out of the app, and the last row for that reason.
+        turnOffQuitRow = settingsRow("Quit Smart Cooler", symbol: "xmark.circle") {
             [weak self] in self?.turnOffAndQuit()
         }
         let turnOffAndQuit = wrap(turnOffQuitRow)
@@ -176,18 +227,25 @@ extension AppDelegate: NSMenuDelegate {
         rows = MenuRows(updateBanner: updateBannerItem,
                         skipUpdate: skipUpdate,
                         coolerPanel: coolerPanelItem,
+                        targetBar: targetBarItem,
                         devicesHeader: devicesHeader,
                         devicePicker: devicePickerItem,
                         coolingHeader: coolingHeader,
                         modeSwitch: modeSwitchItem,
                         autoOptions: autoOptionsItem,
+                        turboPreset: turboPresetItem,
+                        turboStatus: turboStatusItem,
                         coolingSlider: coolingSliderItem,
                         manualTimer: manualTimerItem,
+                        lowTecToggle: lowTecToggleItem,
                         ledHeader: ledHeader,
                         effect: effectItem,
                         breathToggle: breathToggleItem,
                         color: colorItem,
                         turnOff: turnOff,
+                        multiCoolerToggle: multiCoolerItem,
+                        menuBarBatteryToggle: menuBarBatteryItem,
+                        addCooler: addCooler,
                         changeDevice: changeDevice)
 
         statusItem.menu = menu
@@ -197,6 +255,7 @@ extension AppDelegate: NSMenuDelegate {
 
     /// Animate the fan only while the menu is actually visible.
     func menuWillOpen(_ menu: NSMenu) {
+        sampleBattery()
         coolerPanel.startAnimating()
         refresh()
     }

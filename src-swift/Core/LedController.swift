@@ -66,25 +66,43 @@ final class LedController {
         if ble.isConnected && usesPickedColor { push() }
     }
 
+    /// Updates cached global LED defaults when Multi-Cooler broadcast edits are routed per-cooler.
+    func syncStateFromGlobal(effect: LedEffect? = nil,
+                             breathStyle: BreathStyle? = nil,
+                             hue: Double? = nil) {
+        if let effect { self.effect = effect }
+        if let breathStyle { self.breathStyle = breathStyle }
+        if let hue { self.hue = hue.clamped(to: 0...1) }
+        lastWrittenColor = nil
+    }
+
     // ── Device sync ──────────────────────────────────────────────────────────
 
-    /// Re-sends the current effect. Call after a reconnect settles — the cooler
-    /// comes back up with its light state reset.
-    func reapply() { push() }
+    /// Clears the remembered written colour so the next write is guaranteed to hit the device.
+    func invalidateCache() {
+        lastWrittenColor = nil
+    }
+
+    /// Re-sends the current effect. Call after a reconnect settles or on mode changes
+    /// where cooler hardware firmware resets internal light state to default red.
+    func reapply(dieC: Double? = nil, autopilot: AutopilotPolicy? = nil) {
+        invalidateCache()
+        if effect == .auto, let autopilot = autopilot {
+            updateAutoColor(dieC: dieC, autopilot: autopilot, force: true)
+        } else {
+            push()
+        }
+    }
 
     /// Drives the `auto` effect's temperature colour. Called every tick; writes
-    /// only when the colour actually changes.
-    ///
-    /// While the cooler is off its LED can't show anything, so the remembered
-    /// colour is cleared to force a fresh write when it comes back on.
-    func updateAutoColor(dieC: Double?, autopilot: AutopilotPolicy) {
+    /// only when the colour actually changes unless `force` is true.
+    func updateAutoColor(dieC: Double?, autopilot: AutopilotPolicy, force: Bool = false) {
         guard effect == .auto, ble.isConnected else { return }
-        guard ble.mode.isOn else {
-            lastWrittenColor = nil
-            return
-        }
         let color = autopilot.heatColor(for: dieC)
-        guard color != lastWrittenColor else { return }
+        if !force {
+            guard color != lastWrittenColor else { return }
+        }
+        EventLogger.record("LedController — updateAutoColor: die=\(dieC.map { String(format: "%.1f°C", $0) } ?? "nil"), color=RGB(\(color.r),\(color.g),\(color.b))")
         ble.setLight(effect: LedEffect.DeviceEffect.steady.rawValue, color: color)
         lastWrittenColor = color
     }
@@ -96,7 +114,8 @@ final class LedController {
             ble.setLight(effect: LedEffect.DeviceEffect.off.rawValue)
             lastWrittenColor = .black
 
-        case .colorful:
+        case .colorful, .coolerAuto:
+            // `.coolerAuto` is the REDMAGIC native auto light, which shares byte 0x01.
             ble.setLight(effect: LedEffect.DeviceEffect.rainbow.rawValue)
             lastWrittenColor = nil // device-driven animation
 

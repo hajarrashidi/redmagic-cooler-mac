@@ -6,8 +6,8 @@ import AppKit
 /// so there was no reason to ration the choices.
 final class HueSpectrumPickerView: PanelRowView {
 
-    /// Reports the chosen hue in 0…1, continuously during a drag.
-    var onSelect: ((Double) -> Void)?
+    /// Reports the chosen hue in 0…1 (`isFinal == false` during drag, `true` on mouse-up commit).
+    var onSelect: ((Double, Bool) -> Void)?
 
     private(set) var hue: CGFloat = 0
 
@@ -82,14 +82,15 @@ final class HueSpectrumPickerView: PanelRowView {
 
     // ── Interaction ──────────────────────────────────────────────────────────
 
-    override func mouseDown(with event: NSEvent) { updateHue(from: event) }
-    override func mouseDragged(with event: NSEvent) { updateHue(from: event) }
+    override func mouseDown(with event: NSEvent) { updateHue(from: event, isFinal: false) }
+    override func mouseDragged(with event: NSEvent) { updateHue(from: event, isFinal: false) }
+    override func mouseUp(with event: NSEvent) { updateHue(from: event, isFinal: true) }
 
-    private func updateHue(from event: NSEvent) {
+    private func updateHue(from event: NSEvent, isFinal: Bool) {
         let bar = barRect
         let x = convert(event.locationInWindow, from: nil).x
         hue = ((x - bar.minX) / bar.width).clamped(to: 0...1)
         needsDisplay = true
-        onSelect?(Double(hue))
+        onSelect?(Double(hue), isFinal)
     }
 }

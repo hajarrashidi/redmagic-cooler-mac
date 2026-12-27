@@ -33,6 +33,9 @@ enum Config {
         /// fan write by that much: drop the link in between and the cooler is
         /// left with its TEC off and its fan still spinning at the old speed.
         static let disconnectFlushDelay: TimeInterval = fanWriteDelay + 0.3
+        /// Gap between the power-down cooling write and the LED-off write, so a
+        /// Black Shark BR64 (single write characteristic) accepts both in order.
+        static let powerDownLedDelay: TimeInterval = 0.08
     }
 
     // ── Persisted settings keys ──────────────────────────────────────────────
@@ -41,8 +44,17 @@ enum Config {
     /// existing user, so treat these as a migration surface.
     enum Key {
         static let preferredDevice = "PreferredDeviceUUID"
+        static let preferredDeviceProfileId = "PreferredDeviceProfileId"
+        static let legacyDeviceMigrated = "LegacyPreferredDeviceMigrated"
+        static let multiCoolerEnabled = "MultiCoolerEnabled"       // Bool
+        static let showMenuBarBattery = "ShowMenuBarBattery"       // Bool (default true)
+        static let savedMultiDevices  = "SavedMultiDeviceProfiles" // JSON [SavedCoolerRecord]
+        static let coolerConfigs      = "PerCoolerControlConfigs"  // JSON [UUID: CoolerControlConfig]
         static let appMode         = "AppMode"             // AppMode.rawValue
+        static let turboPreset     = "TurboPreset"         // TurboPreset.rawValue
         static let engageC         = "AutopilotEngageTempC" // Double, °C
+        static let shutoffC        = "AutopilotShutoffTempC" // Double, °C
+        static let smartMaxMinFan  = "SmartMaxMinFanPercent" // Int, 0…100
         // Read only when migrating settings from builds with Standard/Custom.
         static let legacyAutoProfile = "AutoProfile"
         static let legacyCustomEngageC = "CustomEngageTempC"
@@ -61,7 +73,7 @@ enum Config {
     /// Where `UpdateChecker` looks, and how often.
     enum Updates {
         /// The repository releases are published from.
-        static let repository = "hajarrashidi/redmagic-cooler-mac"
+        static let repository = "Despensativo/redmagic-cooler-mac"
 
         /// `/releases/latest` already excludes drafts and prereleases, so
         /// nothing needs filtering on our side.
@@ -99,8 +111,12 @@ enum Config {
     enum Timing {
         /// Master tick: telemetry refresh, control loop, and UI refresh.
         static let poll: TimeInterval = 1.0
+        /// Rolling window for Min / Avg / Max thermal statistics (10 minutes).
+        static let thermalHistoryWindow: TimeInterval = 600.0
         /// How often the autopilot re-evaluates, in ticks of `poll`.
         static let autopilotEveryTicks = 3
+        /// How often the MacBook battery state is sampled, in ticks of `poll`.
+        static let batteryEveryTicks = 2
         /// How often settings are re-asserted to the device, in ticks of `poll`.
         /// The cooler occasionally drops a write; this makes state self-healing.
         static let heartbeatEveryTicks = 30
@@ -115,23 +131,89 @@ enum Config {
         static let terminationDeadline: TimeInterval = 2.0
         /// How long launch waits for a previous instance to release the device.
         static let instanceHandoffTimeout: TimeInterval = 3.5
+        /// Extra wait after force-terminating an instance that ignored the graceful request.
+        static let instanceForceKillTimeout: TimeInterval = 2.0
     }
 
-    // ── Autopilot tuning ─────────────────────────────────────────────────────
+    // ── Autopilot tuning & Step-Ladder ───────────────────────────────────────
 
     enum Autopilot {
-        /// Degrees the die must fall *below* a tier's engage point before that
-        /// tier releases — stops the cooler oscillating around a threshold.
-        static let hysteresisC: Double = 5.0
-        /// How long the temperature must stay low before stepping down a tier.
-        static let cooldownDwell: TimeInterval = 15.0
+        /// Coolers rated at or above this wattage use the quieter high-power Step-Ladder curve
+        /// (`40° / 50° / 60° / > 70°C`), reserving full 40W+ peak output strictly for `> 70°C`.
+        static let highPowerWattsThreshold: Int = 40
 
-        /// Slider minimum doubles as the default: the retired Standard profile
-        /// engaged at 40 °C, and 45 °C is the closest the ladder now gets —
-        /// out of the box the cooler still helps while the Mac is merely warm.
-        static let engageDefaultC: Double = 45.0
-        static let engageMinC: Double = 45.0
-        static let engageMaxC: Double = 85.0
+        /// Standard (< 40W) 4-stage Step-Ladder Trigger Thresholds (°C)
+        static let tier1TriggerC: Double = 40.0 // Min active cooling floor (40% fan)
+        static let tier2TriggerC: Double = 46.0 // Medium cooling (60% fan)
+        static let tier3TriggerC: Double = 52.0 // High boost (80% fan)
+        static let tier4TriggerC: Double = 58.0 // Full Turbo limit (100% fan)
+
+        /// Standard (< 40W) Asymmetric Anti-Chattering Release Thresholds (°C)
+        static let tier1ReleaseC: Double = 38.0 // 2°C buffer below 40°C (aligns with 38°C condensation re-arm floor)
+        static let tier2ReleaseC: Double = 43.0 // 3°C buffer below 46°C
+        static let tier3ReleaseC: Double = 49.0 // 3°C buffer below 52°C
+        static let tier4ReleaseC: Double = 55.0 // 3°C buffer below 58°C
+
+        /// High-Power (40W+) 4-stage Step-Ladder Trigger Thresholds (°C)
+        /// Tier 4 (100% Max / 40W peak) activates strictly ABOVE 70.0°C (`dieC > 70.0`).
+        static let highPowerTier1TriggerC: Double = 40.0 // Quiet (40% fan)
+        static let highPowerTier2TriggerC: Double = 50.0 // Balanced (60% fan)
+        static let highPowerTier3TriggerC: Double = 60.0 // High boost (80% fan / ~25W on BR64)
+        static let highPowerTier4TriggerC: Double = 70.0 // Full Turbo (100% fan / 40W on BR64) — strictly > 70.0°C
+
+        /// High-Power (40W+) Asymmetric Anti-Chattering Release Thresholds (°C)
+        static let highPowerTier1ReleaseC: Double = 38.0 // 2°C buffer below 40°C
+        static let highPowerTier2ReleaseC: Double = 47.0 // 3°C buffer below 50°C
+        static let highPowerTier3ReleaseC: Double = 57.0 // 3°C buffer below 60°C
+        static let highPowerTier4ReleaseC: Double = 67.0 // 3°C buffer below 70°C
+
+        /// Step-down anti-chattering dwell time (seconds)
+        static let stepDownDwellSeconds: TimeInterval = 20.0
+        /// Standby-to-Tier 1 wake confirmation dwell (seconds) to reject transient 1-second micro-spikes
+        static let standbyWakeDwellSeconds: TimeInterval = 4.0
+        /// Thermal velocity drop threshold (°C/s): if die drops faster than this, compress dwell to 3s
+        static let velocityBypassRateCPerSec: Double = -1.0
+        static let fastDwellSeconds: TimeInterval = 3.0
+
+        /// Legacy slider compatibility constants
+        static let hysteresisC: Double = 5.0
+        static let cooldownDwell: TimeInterval = 20.0
+        static let tempMinC: Double = 30.0
+        static let tempMaxC: Double = 80.0
+        static let engageDefaultC: Double = 40.0
+        static let engageMinC: Double = tempMinC + 2.0
+        static let engageMaxC: Double = tempMaxC
+        static let shutoffDefaultC: Double = 38.0
+        static let shutoffMinC: Double = tempMinC
+        static let shutoffMaxC: Double = engageMaxC - 2.0
+        static let smartMaxMinFanDefault: UInt8 = 40
+        static let shutoffFloorC: Double = 38.0
+    }
+
+    // ── Safety Governor ──────────────────────────────────────────────────────
+
+    enum Safety {
+        /// Universal condensation cutoff: whenever Mac die drops below this temperature,
+        /// TEC and fan are forcefully commanded to Standby (0W / 0%) across ALL modes.
+        static let condensationCutoffC: Double = 36.0
+
+        /// Asymmetric re-arm threshold: cooler remains off until Mac die warms back to this temperature.
+        static let condensationRearmC: Double = 38.0
+
+        /// Hot-side heatsink overheat protection (Anti-OTP):
+        /// Black Shark 6 Max / BR64 firmware cuts power/BLE at ~60°C hot-side temperature.
+        /// Stepping down one cooling tier starting at 56°C prevents hardware shutdown loops.
+        static let hotSideThrottleTriggerC: Int = 56
+        /// Emergency faster step-down when hot-side approaches hardware cutoff (58°C vs 60°C OTP).
+        static let hotSideEmergencyEscalateC: Int = 58
+        /// Hysteresis recovery threshold (5°C below trigger) before stepping back up one level.
+        static let hotSideThrottleRecoverC: Int = 51
+        /// Minimum hold time before escalating another step-down at 56–57°C (seconds).
+        static let hotSideEscalateDwellSeconds: TimeInterval = 12.0
+        /// Faster escalation hold time at >= 58°C (seconds).
+        static let hotSideEmergencyDwellSeconds: TimeInterval = 6.0
+        /// Continuous cool-down dwell at <= 51°C before lifting cap by one level (seconds).
+        static let hotSideRecoverDwellSeconds: TimeInterval = 20.0
     }
 
     // ── Diagnostics ──────────────────────────────────────────────────────────

@@ -19,15 +19,22 @@ extension AppDelegate: CoolerBLEManagerDelegate {
             // Seed the telemetry clock at connect, so a device that never sends
             // a frame still registers as silent rather than as "no data yet".
             lastTelemetryAt = Date().timeIntervalSince1970
-            onConnected()
         } else {
             // Stale telemetry is worse than none — it would keep showing the
             // last reading as though the cooler were still reporting.
             telemetry = nil
             mountAttached = nil
             lastTelemetryAt = nil
+            isAddingDevice = false
+            hotSideProtectors.removeAll()
             switchMonitor.reset()
         }
+        refresh()
+        writeProbeSnapshot()
+    }
+
+    func bleManager(_ manager: CoolerBLEManager, didConnectCooler cooler: CoolerBLEManager.ConnectedCoolerInfo) {
+        onCoolerConnected(cooler)
         refresh()
         writeProbeSnapshot()
     }
@@ -36,7 +43,9 @@ extension AppDelegate: CoolerBLEManagerDelegate {
     /// the tick rather than from telemetry, because *silence* is one of the
     /// tells and silence produces no callback to hang this off.
     func updateSwitchMonitor() {
-        guard ble.isConnected, let lastTelemetryAt else {
+        guard ble.connectedCount == 1,
+              let profile = ble.profile, profile.hasPhysicalPowerSwitch,
+              ble.isConnected, let lastTelemetryAt else {
             switchMonitor.reset()
             return
         }
@@ -47,30 +56,70 @@ extension AppDelegate: CoolerBLEManagerDelegate {
                              now: now)
     }
 
-    private func onConnected() {
-        // When the user explicitly asked to connect, command the cooler off
-        // once so it never resumes a stale running state on link-up.
-        //
-        // Only the hardware is touched here — not `appMode`, and not the saved
-        // manual level — so switching to Manual still restores what the user
-        // had chosen, and Auto still engages on its own once the Mac heats up.
-        if turnOffOnConnect {
-            turnOffOnConnect = false
-            ble.apply(mode: .off, fanPercent: 0)
-            EventLogger.record("forced cooler off on connect (preference preserved)")
+    private func onCoolerConnected(_ cooler: CoolerBLEManager.ConnectedCoolerInfo) {
+        guard !isPoweringDown else {
+            EventLogger.record("connected (\(cooler.profile.modelName)) during sleep/power-down — deferring sync until wake")
+            return
+        }
+        sampleThermal()
+        let isAdditional = ble.connectedCount > 1
+
+        if !isAdditional {
+            if turnOffOnConnect {
+                turnOffOnConnect = false
+                resetAllAutopilotsStandby(isStandby: true)
+            }
+            if cooler.supportsLowTec {
+                EventLogger.record("connected (\(cooler.profile.modelName)) — deferring \(appMode.rawValue) sync 1.00s for BR64 initial state readback")
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.00) { [weak self] in
+                    guard let self, !self.isPoweringDown, self.ble.isConnected else { return }
+                    EventLogger.record("connected — syncing \(self.appMode.rawValue) mode to hardware")
+                    self.syncHardwareToActiveMode(force: true)
+                }
+            } else {
+                EventLogger.record("connected (\(cooler.profile.modelName)) — syncing \(appMode.rawValue) mode to hardware")
+                syncHardwareToActiveMode(force: true)
+            }
+        } else {
+            // Secondary cooler joining in Multi-Cooler mode: apply its own saved config
+            // (or seeded default) without disrupting already-running coolers.
+            let syncJoined: () -> Void = { [weak self] in
+                guard let self, !self.isPoweringDown, self.ble.coolerInfo(id: cooler.id)?.isConnected == true else { return }
+                let cfg = self.configForCooler(id: cooler.id)
+                if cfg.appMode == .auto {
+                    let joinedCurve = StepLadderCurve.forProfile(cooler.profile)
+                    let otherOnSameCurve = self.ble.connectedCoolers.contains {
+                        $0.id != cooler.id
+                            && self.configForCooler(id: $0.id).appMode == .auto
+                            && StepLadderCurve.forProfile($0.profile) == joinedCurve
+                    }
+                    if !otherOnSameCurve {
+                        self.autopilotPolicy(for: joinedCurve).resetStandby(isStandby: true)
+                    }
+                }
+                EventLogger.record("multi-cooler — syncing joined \(cooler.profile.modelName) to \(cfg.appMode.rawValue)")
+                self.applyHardwareForCooler(id: cooler.id, force: true)
+            }
+            if cooler.supportsLowTec {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.00, execute: syncJoined)
+            } else {
+                syncJoined()
+            }
         }
 
-        // The cooler forgets its light state across a disconnect. Re-push it,
-        // but only once the link has settled — writes sent immediately after
-        // characteristic discovery are unreliable.
+        // Re-push this cooler's LED state once the link has settled.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
-            self?.led.reapply()
+            guard let self, self.ble.coolerInfo(id: cooler.id)?.isConnected == true else { return }
+            self.lastWrittenAutoLedColor[cooler.id] = nil
+            self.lastWrittenAutoLedTime[cooler.id] = nil
+            self.pushLedForCooler(id: cooler.id, force: true)
         }
     }
 
     func bleManager(_ manager: CoolerBLEManager, didReceive telemetry: CoolerTelemetry) {
         self.telemetry = telemetry
         lastTelemetryAt = Date().timeIntervalSince1970
+        evaluateHotSideProtectors()
         refresh()
         writeProbeSnapshot()
     }
@@ -82,6 +131,7 @@ extension AppDelegate: CoolerBLEManagerDelegate {
     }
 
     func bleManagerDidChangeSettings(_ manager: CoolerBLEManager) {
+        self.telemetry = manager.primaryTelemetry
         refresh()
         writeProbeSnapshot()
     }

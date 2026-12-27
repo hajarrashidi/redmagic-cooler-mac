@@ -60,7 +60,7 @@ enum ConnectionPhase: Equatable {
         switch self {
         case .connecting, .discoveringServices, .discoveringCharacteristics:
             return "Connecting…"
-        case .reconnecting: return "Reconnecting…"
+        case .reconnecting: return "Reconnect"
         case .scanning:     return "Searching…"
         default:            return "Connect"
         }
@@ -71,8 +71,8 @@ enum ConnectionPhase: Equatable {
     /// first — and while Bluetooth itself is off or unauthorised.
     var allowsConnectAction: Bool {
         switch self {
-        case .idle: return true
-        default:    return false
+        case .idle, .reconnecting: return true
+        default:                   return false
         }
     }
 
